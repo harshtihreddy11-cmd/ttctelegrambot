@@ -1,0 +1,18 @@
+cookies.txt
+httpdata.json
+.env
+*.session
+*.session-journal
+__pycache__/
+*.pyc
+bot_downloads/
+*.part.*
+*.zip
+*.zip.*
+# Ignore downloaded course folders if running locally
+Civilization and the Cosmos An Integrated History/
+Food, Science, and the Human Body/
+How to Look at and Understand Great Art/
+Nutrition Made Clear/
+The Everyday Guide to Beer/
+The Everyday Guide to Wine/

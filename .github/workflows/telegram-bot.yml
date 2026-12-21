@@ -1,0 +1,43 @@
+name: Run TTC Telegram Bot
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_minutes:
+        description: "Minutes to keep the bot alive (max ~330 for GitHub's 6h limit)"
+        required: false
+        default: "330"
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install Python dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Run Telegram Bot
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ALLOWED_USER_IDS: ${{ secrets.ALLOWED_USER_IDS }}
+          COOKIES_BASE64: ${{ secrets.COOKIES_BASE64 }}
+          MAX_PART_SIZE_MB: "1900"
+          MAX_RUN_MINUTES: ${{ github.event.inputs.run_minutes || '330' }}
+          DOWNLOAD_ROOT: ${{ runner.temp }}/ttc_telegram_bot
+        run: python -u telegram_bot.py
