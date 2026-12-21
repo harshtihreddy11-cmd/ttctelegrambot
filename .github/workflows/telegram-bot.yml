@@ -46,6 +46,7 @@ jobs:
           ALLOWED_USER_IDS: ${{ secrets.ALLOWED_USER_IDS }}
           COOKIES_BASE64: ${{ secrets.COOKIES_BASE64 }}
           MAX_PART_SIZE_MB: "1900"
+          UPLOAD_WORKERS: "8"
           MAX_RUN_MINUTES: ${{ github.event.inputs.run_minutes || '330' }}
           DOWNLOAD_ROOT: ${{ runner.temp }}/ttc_telegram_bot
         run: python -u telegram_bot.py
