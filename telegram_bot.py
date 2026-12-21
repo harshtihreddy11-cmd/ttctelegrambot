@@ -10,6 +10,7 @@ import tempfile
 import threading
 
 from telethon import TelegramClient, events, Button
+from telethon.sessions import MemorySession
 from telethon.errors import MessageNotModifiedError, FloodWaitError
 
 from downloader import (
@@ -158,14 +159,32 @@ def split_binary_file(filepath, max_bytes):
     return part_paths
 
 
+def zip_batch_and_cleanup(batch_files, output_dir, zip_name, max_part_bytes=MAX_PART_BYTES):
+    """
+    Create a single ZIP archive from batch_files [(fpath, relpath, fsize), ...],
+    deleting each source file immediately after adding it to keep peak disk usage low.
+    If the resulting archive exceeds max_part_bytes, binary-split it into .zip.001, .zip.002, ...
+    """
+    zip_path = os.path.join(output_dir, zip_name)
+    with zipfile.ZipFile(zip_path, "w", allowZip64=True) as zf:
+        for fpath, relpath, _ in batch_files:
+            if not os.path.exists(fpath):
+                continue
+            zf.write(fpath, arcname=relpath, compress_type=zip_compression_for(fpath))
+            # Remove raw file immediately after writing into the zip to minimize disk usage
+            try:
+                os.remove(fpath)
+            except OSError:
+                pass
+
+    if os.path.getsize(zip_path) <= max_part_bytes:
+        return [zip_path]
+    return split_binary_file(zip_path, max_part_bytes)
+
+
 def create_zip_parts(source_dir, output_dir, archive_base, max_part_bytes=MAX_PART_BYTES):
     """
     Package all files in source_dir into one or more ZIP archives, each <= max_part_bytes.
-    - When total size fits in one archive: creates '<archive_base>.zip'.
-    - When total size exceeds max_part_bytes: creates independently extractable
-      '<archive_base>.part01.zip', '<archive_base>.part02.zip', etc.
-    - If a single file alone exceeds max_part_bytes: puts it in its own zip and
-      binary-splits it into '.zip.001', '.zip.002', ... so Telegram never rejects it.
     """
     files = []
     for root, _, filenames in os.walk(source_dir):
@@ -181,17 +200,9 @@ def create_zip_parts(source_dir, output_dir, archive_base, max_part_bytes=MAX_PA
     safe_limit = max(1024 * 1024, max_part_bytes - ZIP_HEADER_MARGIN)
     total_size = sum(size for _, _, size in files)
 
-    # Single-zip fast path
     if total_size <= safe_limit:
-        single_path = os.path.join(output_dir, f"{archive_base}.zip")
-        with zipfile.ZipFile(single_path, "w", allowZip64=True) as zf:
-            for fpath, relpath, _ in files:
-                zf.write(fpath, arcname=relpath, compress_type=zip_compression_for(fpath))
-        if os.path.getsize(single_path) <= max_part_bytes:
-            return [single_path]
-        return split_binary_file(single_path, max_part_bytes)
+        return zip_batch_and_cleanup(files, output_dir, f"{archive_base}.zip", max_part_bytes=max_part_bytes)
 
-    # Multi-part standalone ZIP grouping
     batches = []
     current_batch = []
     current_size = 0
@@ -218,17 +229,57 @@ def create_zip_parts(source_dir, output_dir, archive_base, max_part_bytes=MAX_PA
 
     out_paths = []
     for idx, batch in enumerate(batches, 1):
-        part_zip = os.path.join(output_dir, f"{archive_base}.part{idx:02d}.zip")
-        with zipfile.ZipFile(part_zip, "w", allowZip64=True) as zf:
-            for fpath, relpath, _ in batch:
-                zf.write(fpath, arcname=relpath, compress_type=zip_compression_for(fpath))
-
-        if os.path.getsize(part_zip) <= max_part_bytes:
-            out_paths.append(part_zip)
-        else:
-            out_paths.extend(split_binary_file(part_zip, max_part_bytes))
-
+        out_paths.extend(
+            zip_batch_and_cleanup(batch, output_dir, f"{archive_base}.part{idx:02d}.zip", max_part_bytes=max_part_bytes)
+        )
     return out_paths
+
+
+def download_single_episode(session, player_config, course_dir, ep, mode, quality):
+    """Download one episode and return (filepath_or_None, error_message_or_None)."""
+    ep_index = ep["index"]
+    ep_sku = ep["sku"]
+    ep_title = ep["title"]
+
+    master_url, master_content = resolve_master_playlist(session, player_config, ep_sku)
+    if not master_url or not master_content:
+        return None, f"{ep_index:02d} ({ep_sku}): could not resolve master playlist"
+
+    if mode == "audio":
+        filename = format_episode_filename(ep_index, ep_title)
+        filepath = os.path.join(course_dir, filename)
+        audio_url = parse_audio_variant_from_master(master_content, master_url) or master_url
+        use_adtstoasc = is_adts_ts_playlist(session, audio_url)
+        ok = download_audio_with_ffmpeg(audio_url, filepath, use_adtstoasc=use_adtstoasc)
+
+    elif mode == "video":
+        filename = format_video_filename(ep_index, ep_title)
+        filepath = os.path.join(course_dir, filename)
+        variants = parse_video_variants_from_master(master_content, master_url)
+        selected = select_video_variant(variants, quality)
+        if not selected:
+            return None, f"{ep_index:02d} ({ep_sku}): no video variant found"
+        audio_url = parse_audio_variant_from_master(master_content, master_url)
+        use_adtstoasc = is_adts_ts_playlist(session, audio_url) if audio_url else False
+        ok = download_video_with_ffmpeg(selected["url"], audio_url, filepath, use_adtstoasc=use_adtstoasc)
+
+    elif mode == "subtitle":
+        filename = format_subtitle_filename(ep_index, ep_title)
+        filepath = os.path.join(course_dir, filename)
+        sidecar_url = parse_subtitle_variant_from_master(master_content, master_url)
+        if sidecar_url:
+            ok = download_sidecar_subtitles_with_ffmpeg(sidecar_url, filepath)
+        else:
+            low_url, _ = parse_lowest_video_variant_from_master(master_content, master_url)
+            if not low_url:
+                return None, f"{ep_index:02d} ({ep_sku}): no video variant for CC1"
+            ok = extract_cc1_subtitles_with_ffmpeg(low_url, filepath)
+    else:
+        return None, f"{ep_index:02d} ({ep_sku}): unknown mode {mode}"
+
+    if ok and os.path.exists(filepath):
+        return filepath, None
+    return None, f"{ep_index:02d} ({ep_sku}): download failed"
 
 
 def probe_course_and_qualities(cookies_path, course_url, fetch_qualities=False):
@@ -373,8 +424,53 @@ def build_quality_buttons(qualities):
     return rows
 
 
+async def upload_zip_files(client, chat_id, status_msg, course_title, label, zip_paths, part_counter):
+    """Upload one or more zip files to Telegram and delete each file immediately after sending."""
+    for zpath in zip_paths:
+        part_counter[0] += 1
+        part_num = part_counter[0]
+        zsize = os.path.getsize(zpath)
+        zname = os.path.basename(zpath)
+        upload_last_edit = [0.0]
+
+        async def upload_progress(sent, total_bytes):
+            now = time.time()
+            if now - upload_last_edit[0] >= 4.0 or sent == total_bytes:
+                upload_last_edit[0] = now
+                pct = (sent / total_bytes * 100) if total_bytes else 0
+                await safe_edit(
+                    status_msg,
+                    f"Uploading Part {part_num}: {zname}\n"
+                    f"{format_bytes(sent)} / {format_bytes(total_bytes)} ({pct:.1f}%)",
+                )
+
+        caption = (
+            f"{course_title}\n"
+            f"Mode: {label}\n"
+            f"Part {part_num} ({format_bytes(zsize)})"
+        )
+        if zname.endswith(".001"):
+            caption += "\n\nNote: Single file exceeded 2 GB and was split into binary parts (.001, .002, ...). Join with 7-Zip or cat."
+
+        CURRENT_JOB["status"] = f"Uploading Part {part_num} ({zname})"
+        await client.send_file(
+            chat_id,
+            zpath,
+            caption=caption,
+            force_document=True,
+            progress_callback=upload_progress,
+        )
+        try:
+            os.remove(zpath)
+        except OSError:
+            pass
+
+
 async def process_course_job(client, chat_id, user_id, course, mode, quality="best"):
-    """Download a course, zip it (splitting into <= ~1.9 GB parts), upload to Telegram, and clean up."""
+    """
+    Download a course in rolling <= ~1.9 GB batches, zip & upload each batch immediately,
+    and delete raw/zip files as soon as they are processed so cloud disk usage stays low.
+    """
     if JOB_LOCK.locked():
         await client.send_message(
             chat_id,
@@ -383,13 +479,20 @@ async def process_course_job(client, chat_id, user_id, course, mode, quality="be
         return
 
     async with JOB_LOCK:
-        loop = asyncio.get_running_loop()
         cancel_event = threading.Event()
         job_dir = tempfile.mkdtemp(prefix="ttc_job_", dir=DOWNLOAD_ROOT)
         zip_dir = os.path.join(job_dir, "_zips")
         os.makedirs(zip_dir, exist_ok=True)
 
         course_title = course["title"]
+        safe_title = sanitize_filename(course_title)
+        course_dir = os.path.join(job_dir, safe_title)
+        os.makedirs(course_dir, exist_ok=True)
+
+        label = f"{MODE_LABELS[mode]} ({quality})" if mode == "video" else MODE_LABELS[mode]
+        archive_base = sanitize_filename(f"{course_title} - {label}")
+        safe_limit = max(1024 * 1024, MAX_PART_BYTES - ZIP_HEADER_MARGIN)
+
         CURRENT_JOB.update({
             "running": True,
             "user_id": user_id,
@@ -404,34 +507,122 @@ async def process_course_job(client, chat_id, user_id, course, mode, quality="be
             chat_id,
             f"Starting {MODE_LABELS[mode]} download:\n{course_title}\n"
             f"Episodes: {len(course['episodes'])}"
-            + (f"\nQuality: {quality}" if mode == "video" else ""),
+            + (f"\nQuality: {quality}" if mode == "video" else "")
+            + f"\nStreaming in <= {MAX_PART_SIZE_MB} MB ZIP parts",
         )
 
         last_edit_time = [0.0]
 
-        def thread_progress(text):
+        async def throttled_status(text, force=False):
             CURRENT_JOB["status"] = text
             now = time.time()
-            if now - last_edit_time[0] >= 4.0:
+            if force or (now - last_edit_time[0] >= 4.0):
                 last_edit_time[0] = now
-                asyncio.run_coroutine_threadsafe(safe_edit(status_msg, text), loop)
+                await safe_edit(status_msg, text)
 
         try:
             cookies_path = resolve_cookies_path(job_dir)
+            session = load_cookies_from_file(cookies_path)
 
-            course_dir, downloaded, failed, cancelled = await asyncio.to_thread(
-                run_course_download,
-                cookies_path,
-                course,
-                mode,
-                quality,
-                job_dir,
-                thread_progress,
-                cancel_event,
-            )
+            episodes = course["episodes"]
+            total = len(episodes)
+            downloaded = 0
+            failed = []
+            cancelled = False
+
+            current_batch = []
+            current_batch_bytes = 0
+            part_counter = [0]
+            flushed_any = False
+
+            async def flush_batch(batch_items, is_final=False):
+                nonlocal flushed_any
+                if not batch_items:
+                    return
+                next_idx = part_counter[0] + 1
+                if is_final and not flushed_any:
+                    zname = f"{archive_base}.zip"
+                else:
+                    zname = f"{archive_base}.part{next_idx:02d}.zip"
+
+                await throttled_status(f"Zipping {len(batch_items)} file(s) into {zname}...", force=True)
+                zip_paths = await asyncio.to_thread(
+                    zip_batch_and_cleanup,
+                    batch_items,
+                    zip_dir,
+                    zname,
+                    MAX_PART_BYTES,
+                )
+                flushed_any = True
+                await upload_zip_files(client, chat_id, status_msg, course_title, label, zip_paths, part_counter)
+
+            # Download guidebook into the first batch if available
+            if course.get("guidebook_url"):
+                await throttled_status(f"Downloading guidebook for {course_title}...", force=True)
+                await asyncio.to_thread(
+                    download_pdf_guidebook,
+                    session,
+                    course["guidebook_url"],
+                    course_dir,
+                    course_title,
+                )
+                guidebook_path = os.path.join(course_dir, f"{safe_title}_Guidebook.pdf")
+                if os.path.exists(guidebook_path):
+                    gsize = os.path.getsize(guidebook_path)
+                    current_batch.append((guidebook_path, os.path.basename(guidebook_path), gsize))
+                    current_batch_bytes += gsize
+
+            for pos, ep in enumerate(episodes, 1):
+                if cancel_event.is_set():
+                    cancelled = True
+                    break
+
+                free_gb = shutil.disk_usage(DOWNLOAD_ROOT).free / (1024 ** 3)
+                await throttled_status(
+                    f"[{label}] {course_title}\n"
+                    f"Episode {pos}/{total}: {ep['title']}\n"
+                    f"Current batch: {format_bytes(current_batch_bytes)} / {MAX_PART_SIZE_MB} MB\n"
+                    f"Sent parts: {part_counter[0]} | Free disk: {free_gb:.1f} GB",
+                    force=True,
+                )
+
+                fpath, err = await asyncio.to_thread(
+                    download_single_episode,
+                    session,
+                    course["player_config"],
+                    course_dir,
+                    ep,
+                    mode,
+                    quality,
+                )
+
+                if err or not fpath:
+                    failed.append(err or f"{ep['index']:02d}: download failed")
+                    continue
+
+                downloaded += 1
+                fsize = os.path.getsize(fpath)
+                item = (fpath, os.path.basename(fpath), fsize)
+
+                # If adding this file would exceed the part limit, zip & upload current batch first
+                if current_batch and (current_batch_bytes + fsize > safe_limit):
+                    await flush_batch(current_batch, is_final=False)
+                    current_batch = []
+                    current_batch_bytes = 0
+
+                if fsize > safe_limit:
+                    await flush_batch([item], is_final=(pos == total and not flushed_any))
+                else:
+                    current_batch.append(item)
+                    current_batch_bytes += fsize
+
+                await asyncio.sleep(0.5)
 
             if cancelled:
-                await safe_edit(status_msg, f"Cancelled: {course_title} ({downloaded} downloaded before cancel).")
+                await safe_edit(
+                    status_msg,
+                    f"Cancelled: {course_title} ({downloaded} downloaded, {part_counter[0]} part(s) sent before cancel).",
+                )
                 return
 
             if downloaded == 0:
@@ -439,66 +630,15 @@ async def process_course_job(client, chat_id, user_id, course, mode, quality="be
                 await safe_edit(status_msg, f"Download failed for {course_title}:\n{details}")
                 return
 
-            # Package into zip file(s) <= MAX_PART_BYTES
-            label = f"{MODE_LABELS[mode]} ({quality})" if mode == "video" else MODE_LABELS[mode]
-            archive_base = sanitize_filename(f"{course_title} - {label}")
-            await safe_edit(status_msg, f"Zipping {downloaded} files for {course_title}...\n(Part limit: {MAX_PART_SIZE_MB} MB)")
+            # Flush the final batch
+            await flush_batch(current_batch, is_final=True)
 
-            zip_paths = await asyncio.to_thread(
-                create_zip_parts,
-                course_dir,
-                zip_dir,
-                archive_base,
-                MAX_PART_BYTES,
+            summary = (
+                f"Done! {course_title}\n"
+                f"Mode: {label}\n"
+                f"Downloaded: {downloaded}/{total}\n"
+                f"Sent: {part_counter[0]} zip part(s)."
             )
-
-            if not zip_paths:
-                await safe_edit(status_msg, f"No files available to zip for {course_title}.")
-                return
-
-            # Delete raw downloaded folder before uploading to free cloud disk space
-            shutil.rmtree(course_dir, ignore_errors=True)
-
-            total_parts = len(zip_paths)
-            for idx, zpath in enumerate(zip_paths, 1):
-                zsize = os.path.getsize(zpath)
-                zname = os.path.basename(zpath)
-                upload_last_edit = [0.0]
-
-                async def upload_progress(sent, total_bytes):
-                    now = time.time()
-                    if now - upload_last_edit[0] >= 4.0 or sent == total_bytes:
-                        upload_last_edit[0] = now
-                        pct = (sent / total_bytes * 100) if total_bytes else 0
-                        await safe_edit(
-                            status_msg,
-                            f"Uploading part {idx}/{total_parts}: {zname}\n"
-                            f"{format_bytes(sent)} / {format_bytes(total_bytes)} ({pct:.1f}%)",
-                        )
-
-                caption = (
-                    f"{course_title}\n"
-                    f"Mode: {label}\n"
-                    f"Part: {idx}/{total_parts} ({format_bytes(zsize)})"
-                )
-                if idx == 1 and zname.endswith(".001"):
-                    caption += "\n\nNote: Single file exceeded 2 GB and was split into binary parts (.001, .002, ...). Join with 7-Zip or cat."
-
-                CURRENT_JOB["status"] = f"Uploading part {idx}/{total_parts} ({zname})"
-                await client.send_file(
-                    chat_id,
-                    zpath,
-                    caption=caption,
-                    force_document=True,
-                    progress_callback=upload_progress,
-                )
-                # Remove uploaded part immediately to minimize cloud disk usage
-                try:
-                    os.remove(zpath)
-                except OSError:
-                    pass
-
-            summary = f"Done! {course_title}\nMode: {label}\nDownloaded: {downloaded}/{len(course['episodes'])}\nSent: {total_parts} zip part(s)."
             if failed:
                 summary += "\n\nFailed:\n" + "\n".join(failed[:10])
                 if len(failed) > 10:
@@ -688,8 +828,8 @@ async def run_bot():
         sys.exit(1)
 
     os.makedirs(DOWNLOAD_ROOT, exist_ok=True)
-    session_path = os.path.join(DOWNLOAD_ROOT, "ttc_bot")
-    client = TelegramClient(session_path, int(API_ID_RAW), API_HASH)
+    # Use MemorySession so a full disk can never trigger sqlite3 OperationalError
+    client = TelegramClient(MemorySession(), int(API_ID_RAW), API_HASH)
     register_handlers(client)
 
     await client.start(bot_token=BOT_TOKEN)
